@@ -8,6 +8,7 @@ final class HTTPServer {
     let webDir: URL
     let q: DispatchQueue
     var onWebSocket: ((WSConn) -> Void)?
+    var onReady: (() -> Void)?          // the port is ours: only now start capture and the tunnel
     private var listener: NWListener?
 
     init(port: UInt16, webDir: URL, queue: DispatchQueue) {
@@ -26,8 +27,14 @@ final class HTTPServer {
         // is reachable only through the ssh tunnel
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: p)
         let l = try NWListener(using: params)
-        l.stateUpdateHandler = { [port] st in
-            if case .failed(let e) = st { log("сервер: порт \(port) недоступен: \(e)"); exit(1) }
+        // a second copy (launched twice) must exit before it touches capture or the tunnel:
+        // its ssh would otherwise kick out the running copy's tunnel
+        l.stateUpdateHandler = { [weak self, port] st in
+            switch st {
+            case .ready: self?.onReady?(); self?.onReady = nil
+            case .failed(let e): log("сервер: порт \(port) недоступен: \(e)"); exit(1)
+            default: break
+            }
         }
         l.newConnectionHandler = { [weak self] c in
             guard let self else { return }
@@ -130,6 +137,9 @@ final class WSConn {
     private(set) var closed = false
     private(set) var closeReason = ""         // for the log: who hung up and why
     private(set) var pendingBytes = 0
+    /// Largest message accepted. Before the password it only has to fit the auth message, so a stranger can't
+    /// make the Mac buffer megabytes; Streamer raises it after a successful login.
+    var maxMessage = 64 << 10
     private var rx: [UInt8]
     private var frag = [UInt8]()
     private var fragOp: UInt8 = 0
@@ -170,7 +180,12 @@ final class WSConn {
                 for k in 2..<10 { len = len << 8 | Int(rx[k]) }
                 i = 10
             }
-            guard len <= 8 << 20 else { close("слишком большой кадр"); return }
+            // len < 0: a 64-bit length with the top bit set — it used to crash the range below.
+            // Continuation frames count together with what is already collected.
+            guard len >= 0, (op == 0 ? frag.count : 0) + len <= maxMessage else {
+                close("слишком большое сообщение")
+                return
+            }
             var mask = [UInt8](repeating: 0, count: 4)
             if masked {
                 guard rx.count >= i + 4 else { return }

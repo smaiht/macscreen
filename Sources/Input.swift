@@ -117,7 +117,12 @@ final class Input {
 
     // MARK: mouse
 
-    private func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
+    /// A number from the phone, kept within ±100 000: converting a huge or infinite value to an integer
+    /// (event deltas, scroll) would crash the program.
+    private func num(_ v: Any?) -> Double? {
+        guard let d = (v as? NSNumber)?.doubleValue, d.isFinite else { return nil }
+        return max(-100_000, min(100_000, d))
+    }
 
     private func point(_ o: [String: Any]) -> CGPoint? {
         guard let x = num(o["x"]), let y = num(o["y"]) else { return nil }

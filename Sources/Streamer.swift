@@ -4,6 +4,7 @@ import VideoToolbox
 import CoreMedia
 import CoreVideo
 import QuartzCore
+import CryptoKit
 
 struct Rect: Equatable {
     var x = 0, y = 0, w = 0, h = 0
@@ -17,6 +18,7 @@ struct Rect: Equatable {
 /// On a slow network the frame rate drops instead of lag piling up.
 final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private let cfg: Config
+    private let passwordHash: SHA256.Digest    // compared as hashes: the time it takes says nothing about the password
     private let q: DispatchQueue
     private let input: Input
     private let inputQ = DispatchQueue(label: "macscreen.input")
@@ -47,6 +49,7 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     init(cfg: Config, queue: DispatchQueue, input: Input, width: Int, height: Int, scale: Double) {
         self.cfg = cfg
+        self.passwordHash = SHA256.hash(data: Data(cfg.password.utf8))
         self.q = queue
         self.input = input
         self.W = width
@@ -129,12 +132,13 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
                   let o = (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any],
                   let t = o["t"] as? String else { return }
             if !authed {
-                guard t == "auth", let k = o["k"] as? String, k == self.cfg.password else {
+                guard t == "auth", let k = o["k"] as? String, SHA256.hash(data: Data(k.utf8)) == self.passwordHash else {
                     log("вход: неверный пароль")
                     ws.close(saying: ["t": "err", "m": "bad key"], "неверный пароль")
                     return
                 }
                 authed = true
+                ws.maxMessage = 8 << 20                 // a long paste from the phone
                 // the page says why it (re)connects and how old it is: "start, страница 0 с" right after another
                 // connection means the page itself was reloaded
                 var why = ""

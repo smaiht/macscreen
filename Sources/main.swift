@@ -195,17 +195,18 @@ if cfg.awake {
 let q = DispatchQueue(label: "macscreen.main")
 let input = Input(scale: screenScale)
 let streamer = Streamer(cfg: cfg, queue: q, input: input, width: screenW, height: screenH, scale: screenScale)
+let tunnel: Tunnel? = cfg.tunnel ? Tunnel(remote: cfg.remote, sshPort: cfg.sshPort, localPort: cfg.port, remotePort: cfg.remotePort, publicURL: cfg.publicURL) : nil
 let server = HTTPServer(port: cfg.port, webDir: cfg.webDir, queue: q)
 server.onWebSocket = { ws in streamer.attach(ws) }
+server.onReady = {
+    streamer.start()
+    tunnel?.start()
+}
 do { try server.start() } catch { log("не смог занять порт \(cfg.port): \(error)"); exit(1) }
 
 if !FileManager.default.fileExists(atPath: cfg.webDir.appendingPathComponent("index.html").path) {
     log("ВНИМАНИЕ: нет \(cfg.webDir.path)/index.html")
 }
-
-streamer.start()
-let tunnel: Tunnel? = cfg.tunnel ? Tunnel(remote: cfg.remote, sshPort: cfg.sshPort, localPort: cfg.port, remotePort: cfg.remotePort, publicURL: cfg.publicURL) : nil
-tunnel?.start()
 
 let day = DateFormatter()
 day.dateFormat = "yyyy-MM-dd"

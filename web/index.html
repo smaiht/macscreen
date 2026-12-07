@@ -116,6 +116,8 @@ let curRect = null;
 const mods = new Set();
 let nFrames = 0, nBytes = 0, rtt = 0, lastWH = '';
 let lastRx = 0, retryTimer = 0;  // lastRx: Date.now() of the last message — a silent socket is a dead one
+let keyAsked = 0;                // when a keyframe was asked for: until it comes it may hold the line for long
+let needKey = false;             // the password prompt was cancelled: wait for a tap instead of asking again
 let sticky = '', lastStats = '';  // sticky: a hint the once-a-second stats must not overwrite
 
 let pad = false, cur = null, curAt = 0, macCur = null;   // touchpad mode: our cursor (mac px), when we last moved it, where the Mac says it is
@@ -134,11 +136,13 @@ function connect(why = 'retry') {
   clearTimeout(retryTimer);
   drop();
   replaced = false;
+  needKey = false;
   if (!KEY) {
     // the password itself, or the whole link from «macscreen qr»
     const typed = (prompt('Пароль (PASSWORD в .env на маке) или ссылка из «macscreen qr»') || '').trim();
     const inLink = typed.match(/#k=([^&]+)/);
-    KEY = inLink ? keyFrom(inLink[1]) : typed;
+    KEY = (inLink ? keyFrom(inLink[1]) : typed) || null;
+    if (!KEY) { needKey = true; status('нужен пароль — тапни'); return; }
     try { localStorage.setItem('macscreen.k', KEY); } catch (e) {}
   }
   const u = new URL('ws', location.href);
@@ -204,6 +208,7 @@ function onFrame(ab) {
   send({ t: 'ack', s: seq });
   nFrames++; nBytes += ab.byteLength; lastWH = w + '×' + h;
   if (key) {
+    keyAsked = 0;
     const desc = new Uint8Array(ab.slice(16, 16 + cl));
     const codec = 'avc1.' + [1, 2, 3].map(i => desc[i].toString(16).padStart(2, '0')).join('');
     const sig = codec + ' ' + w + 'x' + h + ' ' + desc.join(',');
@@ -221,9 +226,10 @@ function onFrame(ab) {
   try {
     dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq, data: new Uint8Array(ab, 16 + cl) }));
   } catch (e) {
-    console.warn(e); resetDecoder(); send({ t: 'kf' });
+    console.warn(e); resetDecoder(); askKey();
   }
 }
+function askKey() { keyAsked = Date.now(); send({ t: 'kf' }); }
 
 function makeDecoder() {
   dec = new VideoDecoder({
@@ -237,7 +243,7 @@ function makeDecoder() {
     error: e => {
       console.warn('decoder', e);
       dec = null; decSig = ''; haveKey = false; rectOf.clear();
-      send({ t: 'kf' });
+      askKey();
     }
   });
 }
@@ -295,6 +301,7 @@ function sendRect(force) {
   const x0 = Math.max(0, Math.floor(nx0 - mx)) & ~1, y0 = Math.max(0, Math.floor(ny0 - my)) & ~1;
   const x1 = Math.min(W, Math.ceil(nx1 + mx)), y1 = Math.min(H, Math.ceil(ny1 + my));
   const w = Math.min((x1 - x0 + 1) & ~1, (W - x0) & ~1), h = Math.min((y1 - y0 + 1) & ~1, (H - y0) & ~1);
+  if (!c || c.w !== w || c.h !== h) keyAsked = Date.now();   // a new size comes as a keyframe
   curRect = { x: x0, y: y0, w, h };
   send({ t: 'rect', x: x0, y: y0, w, h });
 }
@@ -345,7 +352,7 @@ const ringHide = () => { ring.className = ''; };
 
 cv.addEventListener('touchstart', e => {
   e.preventDefault();
-  if (replaced && !ws) { connect('tap'); return; }
+  if ((replaced || needKey) && !ws) { connect('tap'); return; }
   const p = pts(e);
   const busy = !!g && g.mode !== 'tap' && g.mode !== 'two';   // a finger joined a pan/hold/drag/scroll: no right click
   if (g) { clearTimeout(g.timer); if (g.mode === 'drag') endDrag(g); }
@@ -533,7 +540,10 @@ function flushScroll() {
 
 // ---------- mouse/trackpad (when opened on a computer) ----------
 let md = null;
-cv.addEventListener('mousedown', e => { md = { sx: e.clientX, sy: e.clientY, vx0: vx, vy0: vy, moved: false, b: e.button }; });
+cv.addEventListener('mousedown', e => {
+  if ((replaced || needKey) && !ws) { connect('tap'); return; }
+  md = { sx: e.clientX, sy: e.clientY, vx0: vx, vy0: vy, moved: false, b: e.button };
+});
 addEventListener('mousemove', e => {
   if (!md) return;
   const dx = e.clientX - md.sx, dy = e.clientY - md.sy;
@@ -677,8 +687,11 @@ setInterval(() => {
     if (!sticky) status(lastStats);
   }
   nFrames = 0; nBytes = 0;
-  // pongs come every second: 8 s of silence means the socket is dead even if the browser doesn't know yet
-  if (ws && Date.now() - lastRx > 8000) { status('связь зависла — переподключаюсь…'); connect('watchdog'); }
+  // pongs come every second: 12 s of silence means the socket is dead even if the browser doesn't know yet.
+  // But one big message holds back everything behind it: a 300 KB keyframe takes 20 s at 120 kbit/s, and
+  // cutting it off at 8 s gave an endless reconnect loop on a slow line. So up to 30 s while a keyframe is due.
+  const limit = keyAsked && Date.now() - keyAsked < 30000 ? 30000 : 12000;
+  if (ws && Date.now() - lastRx > limit) { status('связь зависла — переподключаюсь…'); connect('watchdog'); }
 }, 1000);
 // Back from the background (phone was locked, another app): iOS may have dropped the picture and the socket.
 // Ask for a ping and a fresh keyframe; reconnect only if nothing at all comes back within 2.5 s.
@@ -688,7 +701,7 @@ document.addEventListener('visibilitychange', () => {
   if (!ws || ws.readyState > 1) { connect('visible'); return; }
   const t = Date.now();
   send({ t: 'ping', c: performance.now() });
-  send({ t: 'kf' });
+  askKey();
   setTimeout(() => { if (ws && lastRx < t && !replaced) { status('связь зависла — переподключаюсь…'); connect('visible'); } }, 2500);
 });
 window.macscreen = { get zoom() { return zoom; }, get view() { return [vx, vy, cw / zoom, ch / zoom]; }, get rect() { return curRect; },

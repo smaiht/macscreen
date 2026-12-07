@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Mac">
+<meta name="theme-color" content="#161616">
+<title>Mac</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: dark }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent }
+html, body { margin: 0; height: 100%; background: #000; color: #ddd; overflow: hidden; overscroll-behavior: none;
+  font: 14px -apple-system, system-ui, sans-serif; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none }
+#v { position: fixed; left: 0; top: 0; display: block; touch-action: none; background: #000 }
+#st { position: fixed; top: calc(4px + env(safe-area-inset-top)); right: 6px; z-index: 3; font-size: 11px; line-height: 1.5;
+  background: rgba(0,0,0,.6); padding: 1px 7px; border-radius: 7px; pointer-events: none; white-space: nowrap }
+#txt { position: fixed; left: 0; right: 0; top: 0; z-index: 2; display: none; gap: 6px;
+  padding: calc(6px + env(safe-area-inset-top)) 6px 6px; background: #161616 }
+#txt.on { display: flex }
+#tawrap { flex: 1; min-width: 0; position: relative; display: flex }
+#ta { flex: 1; min-width: 0; height: 44px; resize: none; border: 0; border-radius: 8px; padding: 10px; background: #262626;
+  color: #eee; font: 16px -apple-system, system-ui, sans-serif; -webkit-user-select: text; user-select: text; outline: none }
+#tahint { position: absolute; left: 11px; right: 8px; top: 12px; color: #777; font-size: 15px; pointer-events: none;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: none }
+#txt.empty #tahint { display: block }
+#txt.live #tpaste { display: none }
+#bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 2; display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none;
+  padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); background: #161616 }
+#bar::-webkit-scrollbar { display: none }
+#bar.kb { padding-bottom: 6px }   /* riding on the keyboard: no home-indicator inset */
+button { flex: 0 0 auto; min-width: 44px; height: 40px; padding: 0 10px; border: 0; border-radius: 8px; background: #2c2c2c;
+  color: #eee; font: 15px -apple-system, system-ui, sans-serif; touch-action: manipulation }
+button:active { background: #474747 }
+button.on { background: #2463d6 }
+#txt button { height: 44px }
+/* hold feedback under the finger: grows while you hold, filled = drag is ready */
+#ring { position: fixed; z-index: 4; left: 0; top: 0; width: 96px; height: 96px; margin: -48px 0 0 -48px; border-radius: 50%;
+  border: 4px solid #4d8dff; pointer-events: none; display: none }
+#ring.wait { display: block; animation: ring .3s linear .15s both }
+#ring.on { display: block; background: rgba(36, 99, 214, .35) }
+@keyframes ring { from { transform: scale(.3); opacity: 0 } to { transform: scale(1); opacity: 1 } }
+/* touchpad mode: where the click will go. Drawn here at once; the Mac's own arrow in the video comes ~1 ping later */
+#cur { position: fixed; z-index: 1; left: 0; top: 0; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%;
+  border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.8), inset 0 0 0 1px rgba(0,0,0,.8); pointer-events: none; display: none }
+#cur::after { content: ''; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.8) }
+#cur.on { display: block }
+</style>
+</head>
+<body>
+<canvas id="v"></canvas>
+<div id="cur"></div>
+<div id="st">…</div>
+<div id="ring"></div>
+<div id="txt">
+  <button id="tmode" title="⚡ буквы уходят сразу · ✎ строкой: набрал или надиктовал, потом ⏎">⚡</button>
+  <div id="tawrap">
+    <textarea id="ta" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+    <span id="tahint"></span>
+  </div>
+  <button id="tsend" title="Enter">⏎</button>
+  <button id="tpaste" title="Только вставить">Вст</button>
+</div>
+<div id="bar">
+  <button id="kb" title="Клавиатура">Aa</button>
+  <button id="pad" title="Тачпад: палец водит курсор, тап кликает там, где курсор">🖱</button>
+  <button data-k="Escape">Esc</button>
+  <button data-k="Enter">⏎</button>
+  <button data-k="ArrowUp">↑</button>
+  <button data-k="ArrowDown">↓</button>
+  <button data-k="Tab">Tab</button>
+  <button data-k="Tab" data-m="shift">⇧Tab</button>
+  <button data-k="c" data-m="ctrl">^C</button>
+  <button data-k="Backspace">⌫</button>
+  <button data-k="ArrowLeft">←</button>
+  <button data-k="ArrowRight">→</button>
+  <button data-mod="ctrl" title="Ctrl для следующей клавиши/клика">⌃</button>
+  <button data-mod="alt">⌥</button>
+  <button data-mod="cmd">⌘</button>
+  <button data-mod="shift">⇧</button>
+  <button data-k="ArrowLeft" data-m="ctrl">◀ стол</button>
+  <button data-k="ArrowRight" data-m="ctrl">стол ▶</button>
+  <button id="fit" title="Весь экран">⛶</button>
+  <button id="one" title="1 пиксель мака = 1 пиксель телефона">1:1</button>
+</div>
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const cv = $('#v'), ctx = cv.getContext('2d', { alpha: false });
+const stEl = $('#st'), bar = $('#bar'), txt = $('#txt'), ta = $('#ta');
+
+// ---------- password (PASSWORD from the Mac's .env): arrives once as #k=..., then lives in localStorage ----------
+// in the link it is percent-encoded, so any characters survive
+const keyFrom = s => { try { return decodeURIComponent(s); } catch (e) { return s; } };
+let KEY = null;
+{
+  const m = location.hash.match(/k=([^&]+)/);
+  // the password stays in the URL on purpose: "Add to Home Screen" then saves it too (that app has its own storage)
+  if (m) { KEY = keyFrom(m[1]); try { localStorage.setItem('macscreen.k', KEY); } catch (e) {} }
+  if (!KEY) try { KEY = localStorage.getItem('macscreen.k'); } catch (e) {}
+}
+
+// ---------- state ----------
+let W = 0, H = 0;                // mac screen in px
+let buf = null, bctx = null;     // full-size copy of the mac screen; frames are painted into it at their rect
+let dpr = 1, cw = 0, ch = 0;     // canvas size in device px
+let top0 = 0;                    // css px above the canvas (text bar)
+let zoom = 1, vx = 0, vy = 0;    // zoom = device px per mac px; (vx, vy) = mac px at the canvas top-left
+let ws = null, dec = null, decSig = '', haveKey = false, replaced = false;
+const rectOf = new Map();
+let curRect = null;
+const mods = new Set();
+let nFrames = 0, nBytes = 0, rtt = 0, lastWH = '';
+let lastRx = 0, retryTimer = 0;  // lastRx: Date.now() of the last message — a silent socket is a dead one
+let sticky = '', lastStats = '';  // sticky: a hint the once-a-second stats must not overwrite
+
+let pad = false, cur = null, curAt = 0, macCur = null;   // touchpad mode: our cursor (mac px), when we last moved it, where the Mac says it is
+let live = true;                                         // text field: letters go to the Mac at once
+try { pad = localStorage.getItem('macscreen.pad') === '1'; live = localStorage.getItem('macscreen.live') !== '0'; } catch (e) {}
+
+const status = s => { stEl.textContent = s; };
+const hint = s => { sticky = s; status(s || lastStats || '…'); };
+let flashTimer = 0;
+const flash = s => { hint(s); clearTimeout(flashTimer); flashTimer = setTimeout(() => { if (sticky === s) hint(''); }, 2500); };
+const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+
+// ---------- connection ----------
+// why: start | retry | watchdog | visible | tap — goes to the Mac's log with the page's age (a reload shows as start)
+function connect(why = 'retry') {
+  clearTimeout(retryTimer);
+  drop();
+  replaced = false;
+  if (!KEY) {
+    // the password itself, or the whole link from «macscreen qr»
+    const typed = (prompt('Пароль (PASSWORD в .env на маке) или ссылка из «macscreen qr»') || '').trim();
+    const inLink = typed.match(/#k=([^&]+)/);
+    KEY = inLink ? keyFrom(inLink[1]) : typed;
+    try { localStorage.setItem('macscreen.k', KEY); } catch (e) {}
+  }
+  const u = new URL('ws', location.href);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  u.hash = '';
+  status('подключаюсь…');
+  const s = new WebSocket(u);
+  s.binaryType = 'arraybuffer';
+  ws = s;
+  lastRx = Date.now();
+  s.onopen = () => s.send(JSON.stringify({ t: 'auth', k: KEY, why, up: Math.round(performance.now() / 1000) }));
+  s.onmessage = e => {
+    if (ws !== s) return;
+    lastRx = Date.now();
+    if (typeof e.data === 'string') onMsg(JSON.parse(e.data)); else onFrame(e.data);
+  };
+  s.onclose = () => {
+    if (ws !== s) return;
+    ws = null; resetDecoder();
+    if (replaced) { status('открыто на другом устройстве — тапни, чтобы вернуть'); return; }
+    status('нет связи — переподключаюсь…');
+    retryTimer = setTimeout(connect, 1500);
+  };
+}
+
+// Forget the current socket without waiting for it to close: a dead one (phone slept, network changed)
+// can take minutes to report it.
+function drop() {
+  const s = ws;
+  ws = null;
+  if (s) { s.onclose = s.onmessage = null; try { s.close(); } catch (e) {} }
+  resetDecoder();
+}
+
+function onMsg(m) {
+  if (m.t === 'hello') {
+    if (m.w !== W || m.h !== H) {
+      W = m.w; H = m.h;
+      buf = document.createElement('canvas'); buf.width = W; buf.height = H;
+      bctx = buf.getContext('2d', { alpha: false });
+      bctx.fillStyle = '#111'; bctx.fillRect(0, 0, W, H);
+      layout(); fit();
+    }
+    curRect = null;
+    sendRect(true);
+  } else if (m.t === 'pong') {
+    rtt = Math.round(performance.now() - m.c);
+    if (m.x !== undefined) syncCursor(m.x, m.y);
+  } else if (m.t === 'err') {
+    if (m.m === 'bad key') { KEY = null; try { localStorage.removeItem('macscreen.k'); } catch (e) {} status('неверный пароль'); }
+    if (m.m === 'replaced') replaced = true;
+  }
+}
+
+// ---------- video ----------
+// frame = 16-byte header (type, key, x, y, w, h, seq, avcC length) + [avcC on keyframes] + H.264 (AVCC)
+function onFrame(ab) {
+  const dv = new DataView(ab);
+  if (dv.getUint8(0) !== 1) return;
+  const key = dv.getUint8(1) & 1;
+  const x = dv.getUint16(2, true), y = dv.getUint16(4, true), w = dv.getUint16(6, true), h = dv.getUint16(8, true);
+  const seq = dv.getUint32(10, true), cl = dv.getUint16(14, true);
+  send({ t: 'ack', s: seq });
+  nFrames++; nBytes += ab.byteLength; lastWH = w + '×' + h;
+  if (key) {
+    const desc = new Uint8Array(ab.slice(16, 16 + cl));
+    const codec = 'avc1.' + [1, 2, 3].map(i => desc[i].toString(16).padStart(2, '0')).join('');
+    const sig = codec + ' ' + w + 'x' + h + ' ' + desc.join(',');
+    if (!dec || dec.state === 'closed') { makeDecoder(); decSig = ''; }
+    if (sig !== decSig) {
+      dec.configure({ codec, description: desc, codedWidth: w, codedHeight: h, optimizeForLatency: true });
+      decSig = sig;
+    }
+    haveKey = true;
+  } else if (!haveKey || !dec || dec.state !== 'configured') {
+    return;
+  }
+  rectOf.set(seq, [x, y, w, h]);
+  if (rectOf.size > 64) rectOf.delete(rectOf.keys().next().value);
+  try {
+    dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: seq, data: new Uint8Array(ab, 16 + cl) }));
+  } catch (e) {
+    console.warn(e); resetDecoder(); send({ t: 'kf' });
+  }
+}
+
+function makeDecoder() {
+  dec = new VideoDecoder({
+    output: f => {
+      const r = rectOf.get(f.timestamp);
+      rectOf.delete(f.timestamp);
+      if (r && bctx) bctx.drawImage(f, r[0], r[1], r[2], r[3]);
+      f.close();
+      redraw();
+    },
+    error: e => {
+      console.warn('decoder', e);
+      dec = null; decSig = ''; haveKey = false; rectOf.clear();
+      send({ t: 'kf' });
+    }
+  });
+}
+
+function resetDecoder() {
+  try { if (dec && dec.state !== 'closed') dec.close(); } catch (e) {}
+  dec = null; decSig = ''; haveKey = false; rectOf.clear();
+}
+
+// ---------- view ----------
+let rafPending = false;
+function redraw() { if (!rafPending) { rafPending = true; requestAnimationFrame(draw); } }
+function draw() {
+  rafPending = false;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, cw, ch);
+  if (!buf) return;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = zoom < 0.9 ? 'high' : 'low';
+  ctx.setTransform(zoom, 0, 0, zoom, Math.round(-vx * zoom), Math.round(-vy * zoom));
+  ctx.drawImage(buf, 0, 0);
+  curShow();
+}
+
+const minZoom = () => Math.min(cw / W, ch / H);
+function clampView() {
+  if (!W) return;
+  zoom = Math.max(minZoom(), Math.min(zoom, 4));
+  const vw = cw / zoom, vh = ch / zoom;
+  vx = vw >= W ? (W - vw) / 2 : Math.max(0, Math.min(vx, W - vw));
+  vy = vh >= H ? (H - vh) / 2 : Math.max(0, Math.min(vy, H - vh));
+}
+function fit() { if (!W) return; zoom = minZoom(); clampView(); redraw(); rectSoon(); }
+function oneToOne() {
+  if (!W) return;
+  const cx = vx + cw / zoom / 2, cy = vy + ch / zoom / 2;
+  zoom = 1; vx = cx - cw / 2; vy = cy - ch / 2;
+  clampView(); redraw(); rectSoon();
+}
+const toMac = (clientX, clientY) => [vx + clientX * dpr / zoom, vy + (clientY - top0) * dpr / zoom];
+
+// Ask the mac for the visible piece (+5%) in its native pixels. Keep the current piece while it still
+// covers the view and isn't much bigger than needed — then panning doesn't cost a new picture.
+let rectTimer = 0;
+function rectSoon() { clearTimeout(rectTimer); rectTimer = setTimeout(() => sendRect(false), 150); }
+function sendRect(force) {
+  if (!W) return;
+  const vw = cw / zoom, vh = ch / zoom;
+  const nx0 = Math.max(0, vx), ny0 = Math.max(0, vy), nx1 = Math.min(W, vx + vw), ny1 = Math.min(H, vy + vh);
+  const c = curRect;
+  if (!force && c && nx0 >= c.x && ny0 >= c.y && nx1 <= c.x + c.w && ny1 <= c.y + c.h &&
+      c.w * c.h <= 2.5 * (nx1 - nx0) * (ny1 - ny0)) return;
+  const mx = (nx1 - nx0) * 0.05, my = (ny1 - ny0) * 0.05;
+  const x0 = Math.max(0, Math.floor(nx0 - mx)) & ~1, y0 = Math.max(0, Math.floor(ny0 - my)) & ~1;
+  const x1 = Math.min(W, Math.ceil(nx1 + mx)), y1 = Math.min(H, Math.ceil(ny1 + my));
+  const w = Math.min((x1 - x0 + 1) & ~1, (W - x0) & ~1), h = Math.min((y1 - y0 + 1) & ~1, (H - y0) & ~1);
+  curRect = { x: x0, y: y0, w, h };
+  send({ t: 'rect', x: x0, y: y0, w, h });
+}
+
+function layout() {
+  dpr = window.devicePixelRatio || 1;
+  const vv = window.visualViewport;
+  const vh = vv ? vv.height : innerHeight, ot = vv ? vv.offsetTop : 0;
+  const typing = txt.classList.contains('on');
+  const keyboardUp = typing && !!vv && vv.height < innerHeight - 120;
+  // iOS leaves position:fixed bottom elements behind the keyboard: then the bar rides on top of the keyboard,
+  // so Esc, arrows, Tab and ⌃ stay at hand while typing
+  bar.classList.toggle('kb', keyboardUp);
+  bar.style.top = keyboardUp ? (ot + vh - bar.offsetHeight) + 'px' : '';
+  bar.style.bottom = keyboardUp ? 'auto' : '';
+  txt.style.top = ot + 'px';
+  top0 = ot + (typing ? txt.offsetHeight : 0);
+  stEl.style.top = typing ? (top0 + 4) + 'px' : '';           // the status pill moves below the text field
+  const cssW = innerWidth, cssH = Math.max(60, ot + vh - top0 - bar.offsetHeight);
+  cv.style.top = top0 + 'px';
+  cv.style.width = cssW + 'px';
+  cv.style.height = cssH + 'px';
+  cw = Math.round(cssW * dpr); ch = Math.round(cssH * dpr);
+  if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+  if (W) { clampView(); rectSoon(); }
+  redraw();
+}
+
+// ---------- touch ----------
+// Direct (default):
+//   1 finger: tap = click under the finger (two quick taps = double click); move = pan the picture;
+//   hold still until the blue ring fills (~0.45 s), then: move = drag with the left button held, lift = right click.
+// Touchpad (🖱, like RustDesk): the same gestures act at the cursor, and moving one finger moves the cursor
+//   (relative; a fast swipe goes further). Near the edge the picture follows the cursor.
+// 2 fingers (both): tap = right click; pinch = zoom; move together = scroll.
+const SLOP = 10, PAD_SLOP = 6, HOLD_MS = 450, DRAG_SLOP = 5;   // css px, ms, css px
+let g = null, lastTap = { t: 0, x: 0, y: 0, n: 0 };
+const pts = e => Array.from(e.touches, t => ({ x: t.clientX, y: t.clientY }));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+const ring = $('#ring');
+function ringShow(x, y, cls) {
+  ring.style.left = x + 'px'; ring.style.top = y + 'px';
+  if (cls && ring.className !== cls) { ring.className = ''; void ring.offsetWidth; ring.className = cls; }  // restart the animation
+}
+const ringHide = () => { ring.className = ''; };
+
+cv.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (replaced && !ws) { connect('tap'); return; }
+  const p = pts(e);
+  const busy = !!g && g.mode !== 'tap' && g.mode !== 'two';   // a finger joined a pan/hold/drag/scroll: no right click
+  if (g) { clearTimeout(g.timer); if (g.mode === 'drag') endDrag(g); }
+  ringHide(); hint('');
+  const usePad = pad && !!cur;
+  if (usePad) cursorIntoView();
+  if (p.length === 1) {
+    const now = performance.now();
+    const s = { one: true, pad: usePad, mode: 'tap', sx: p[0].x, sy: p[0].y, lx: p[0].x, ly: p[0].y, lt: now, t0: now, vx0: vx, vy0: vy };
+    s.timer = setTimeout(() => {
+      if (g !== s || s.mode !== 'tap') return;
+      s.mode = 'hold'; s.ax = s.lx; s.ay = s.ly;
+      ringShow(s.sx, s.sy, 'on');
+      hint('веди — тащить · отпусти — правый клик');
+    }, HOLD_MS);
+    g = s;
+    ringShow(s.sx, s.sy, 'wait');
+  } else {
+    const m = mid(p[0], p[1]);
+    g = { mode: 'two', pad: usePad, d0: dist(p[0], p[1]), m0: m, lm: m, z0: zoom, t0: performance.now(), anchor: toMac(m.x, m.y), busy };
+  }
+}, { passive: false });
+
+cv.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (!g) return;
+  const p = pts(e);
+  if (p.length === 1 && g.one) {
+    const q = p[0], t = performance.now();
+    const ddx = q.x - g.lx, ddy = q.y - g.ly, ddt = Math.max(1, t - g.lt);
+    g.lx = q.x; g.ly = q.y; g.lt = t;
+    if (g.mode === 'tap' && Math.hypot(q.x - g.sx, q.y - g.sy) > (g.pad ? PAD_SLOP : SLOP)) {
+      clearTimeout(g.timer); ringHide();
+      g.mode = g.pad ? 'point' : 'pan';
+      if (g.pad) { padMove(q.x - g.sx, q.y - g.sy, 1); return; }   // the first few px count too
+    } else if (g.mode === 'hold' && Math.hypot(q.x - g.ax, q.y - g.ay) > DRAG_SLOP) {
+      g.mode = 'drag';                       // the button goes down where the finger went down (or at the cursor)
+      const [x, y] = g.pad ? cur : toMac(g.sx, g.sy);
+      send({ t: 'down', x, y, m: takeMods() });
+      hint('тащу…');
+      if (g.pad) { ringShow(q.x, q.y); padMove(q.x - g.ax, q.y - g.ay, 1); return; }
+    } else if (g.pad && (g.mode === 'point' || g.mode === 'drag')) {
+      if (g.mode === 'drag') ringShow(q.x, q.y);
+      padMove(ddx, ddy, gain(Math.hypot(ddx, ddy) / ddt));
+      return;
+    }
+    if (g.mode === 'pan') {
+      vx = g.vx0 - (q.x - g.sx) * dpr / zoom; vy = g.vy0 - (q.y - g.sy) * dpr / zoom;
+      clampView(); redraw();
+    } else if (g.mode === 'drag') {
+      ringShow(q.x, q.y);
+      const [x, y] = toMac(q.x, q.y);
+      moveSoon(x, y);
+    }
+  } else if (p.length >= 2 && !g.one) {
+    const d = dist(p[0], p[1]), m = mid(p[0], p[1]);
+    if (g.mode === 'two') {
+      if (Math.abs(d - g.d0) > 24) g.mode = 'pinch';
+      else if (Math.hypot(m.x - g.m0.x, m.y - g.m0.y) > 12) g.mode = 'scroll';
+    }
+    if (g.mode === 'pinch') {
+      zoom = Math.max(minZoom(), Math.min(4, g.z0 * d / g.d0));
+      vx = g.anchor[0] - m.x * dpr / zoom;
+      vy = g.anchor[1] - (m.y - top0) * dpr / zoom;
+      clampView(); redraw();
+    } else if (g.mode === 'scroll') {
+      scrollBy((m.x - g.lm.x) * dpr / zoom, (m.y - g.lm.y) * dpr / zoom, g.pad ? cur : g.anchor);
+      g.lm = m;
+    }
+  }
+}, { passive: false });
+
+function touchEnd(e, cancelled) {
+  e.preventDefault();
+  if (!g || e.touches.length > 0) return;
+  const s = g; g = null;
+  clearTimeout(s.timer);
+  ringHide(); hint('');
+  const dt = performance.now() - s.t0;
+  const at = (fx, fy) => s.pad ? cur.slice() : toMac(fx, fy);   // where a click goes
+  if (s.mode === 'tap' && !cancelled) {
+    const now = performance.now();
+    const n = (now - lastTap.t < 350 && Math.hypot(s.sx - lastTap.x, s.sy - lastTap.y) < 30) ? Math.min(lastTap.n + 1, 3) : 1;
+    lastTap = { t: now, x: s.sx, y: s.sy, n };
+    const [x, y] = at(s.sx, s.sy);
+    send({ t: 'click', x, y, b: 0, n, m: takeMods() });
+  } else if (s.mode === 'hold' && !cancelled) {
+    const [x, y] = at(s.sx, s.sy);
+    send({ t: 'click', x, y, b: 1, n: 1, m: takeMods() });
+  } else if (s.mode === 'two' && !s.busy && dt < 400 && !cancelled) {
+    const [x, y] = s.pad ? cur : s.anchor;
+    send({ t: 'click', x, y, b: 1, n: 1, m: takeMods() });
+  } else if (s.mode === 'drag') {
+    endDrag(s);
+  } else if (s.mode === 'scroll') {
+    flushScroll();
+  }
+  if (s.mode === 'pan' || s.mode === 'pinch' || s.mode === 'point') rectSoon();
+}
+cv.addEventListener('touchend', e => touchEnd(e, false), { passive: false });
+cv.addEventListener('touchcancel', e => touchEnd(e, true), { passive: false });
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+function endDrag(s) {
+  flushMove();                               // the last position first, then let go there
+  const [x, y] = s.pad ? cur : toMac(s.lx, s.ly);
+  send({ t: 'up', x, y });
+}
+
+// ---------- touchpad cursor ----------
+const curEl = $('#cur');
+// finger speed (css px/ms) → how much further the cursor goes: 1 = as far as the finger on the picture, up to 3
+const gain = v => 1 + Math.min(2, Math.max(0, v - 0.3) * 2);
+function padMove(dx, dy, k) {
+  cur[0] = Math.max(0, Math.min(W - 1, cur[0] + dx * dpr / zoom * k));
+  cur[1] = Math.max(0, Math.min(H - 1, cur[1] + dy * dpr / zoom * k));
+  curAt = Date.now();
+  follow();
+  curShow();
+  moveSoon(cur[0], cur[1]);
+}
+// keep the cursor 40 px inside the picture: near the edge the picture moves with it
+function follow() {
+  const M = 40 * dpr, x = (cur[0] - vx) * zoom, y = (cur[1] - vy) * zoom, ox = vx, oy = vy;
+  if (x < M) vx -= (M - x) / zoom; else if (x > cw - M) vx += (x - cw + M) / zoom;
+  if (y < M) vy -= (M - y) / zoom; else if (y > ch - M) vy += (y - ch + M) / zoom;
+  if (vx !== ox || vy !== oy) { clampView(); redraw(); rectSoon(); }
+}
+// the cursor comes to where you look: after a pinch elsewhere it starts from the nearest point of the picture
+// instead of the picture jumping back to it. A cursor that is on the picture stays put — right up to the edge.
+function cursorIntoView() {
+  const x0 = Math.max(0, vx), x1 = Math.min(W - 1, vx + cw / zoom), y0 = Math.max(0, vy), y1 = Math.min(H - 1, vy + ch / zoom);
+  if (cur[0] >= x0 && cur[0] <= x1 && cur[1] >= y0 && cur[1] <= y1) return;
+  const mx = Math.min(40 * dpr / zoom, (x1 - x0) / 2), my = Math.min(40 * dpr / zoom, (y1 - y0) / 2);
+  const nx = Math.max(x0 + mx, Math.min(x1 - mx, cur[0])), ny = Math.max(y0 + my, Math.min(y1 - my, cur[1]));
+  cur = [nx, ny]; curAt = Date.now();
+  curShow();
+  moveSoon(nx, ny);
+}
+function curShow() {
+  const on = pad && !!cur && !!W;
+  curEl.classList.toggle('on', on);
+  if (!on) return;
+  curEl.style.left = (cur[0] - vx) * zoom / dpr + 'px';
+  curEl.style.top = top0 + (cur[1] - vy) * zoom / dpr + 'px';
+}
+// the Mac reports its pointer with every pong; take it when we haven't moved ours lately (it lags by a ping)
+function syncCursor(x, y) {
+  macCur = [x, y];
+  if (pad && (!cur || (Date.now() - curAt > 1000 + 2 * rtt && !g))) { cur = [x, y]; curShow(); }
+}
+function setPad(on, quiet) {
+  pad = on;
+  try { localStorage.setItem('macscreen.pad', on ? '1' : '0'); } catch (e) {}
+  $('#pad').classList.toggle('on', on);
+  cur = !on ? null : macCur ? macCur.slice() : W ? [vx + cw / zoom / 2, vy + ch / zoom / 2] : null;
+  if (cur && W) cursorIntoView();
+  curShow();
+  if (!quiet) flash(on ? 'тачпад: палец водит курсор, тап — клик там, где курсор' : 'тап — клик прямо под пальцем');
+}
+
+// pointer moves while dragging: at most one per frame
+let mvPending = null, mvRaf = 0;
+function moveSoon(x, y) {
+  mvPending = [x, y];
+  if (!mvRaf) mvRaf = requestAnimationFrame(flushMove);
+}
+function flushMove() {
+  cancelAnimationFrame(mvRaf); mvRaf = 0;
+  if (mvPending) { send({ t: 'move', x: mvPending[0], y: mvPending[1] }); mvPending = null; }
+}
+
+// scroll: finger down = content down (like on the phone itself)
+let sAcc = { dx: 0, dy: 0, x: 0, y: 0 }, sTimer = 0;
+function scrollBy(dx, dy, at) {
+  sAcc.dx += dx; sAcc.dy += dy; sAcc.x = at[0]; sAcc.y = at[1];
+  if (!sTimer) sTimer = setTimeout(flushScroll, 33);
+}
+function flushScroll() {
+  clearTimeout(sTimer); sTimer = 0;
+  if (Math.abs(sAcc.dx) >= 1 || Math.abs(sAcc.dy) >= 1)
+    send({ t: 'scroll', x: sAcc.x, y: sAcc.y, dx: Math.round(sAcc.dx), dy: Math.round(sAcc.dy) });
+  sAcc.dx = 0; sAcc.dy = 0;
+}
+
+// ---------- mouse/trackpad (when opened on a computer) ----------
+let md = null;
+cv.addEventListener('mousedown', e => { md = { sx: e.clientX, sy: e.clientY, vx0: vx, vy0: vy, moved: false, b: e.button }; });
+addEventListener('mousemove', e => {
+  if (!md) return;
+  const dx = e.clientX - md.sx, dy = e.clientY - md.sy;
+  if (!md.moved && Math.hypot(dx, dy) > 4) md.moved = true;
+  if (md.moved) { vx = md.vx0 - dx * dpr / zoom; vy = md.vy0 - dy * dpr / zoom; clampView(); redraw(); }
+});
+addEventListener('mouseup', e => {
+  if (!md) return;
+  if (!md.moved) { const [x, y] = toMac(e.clientX, e.clientY); send({ t: 'click', x, y, b: md.b === 2 ? 1 : 0, n: e.detail || 1, m: takeMods() }); }
+  else rectSoon();
+  md = null;
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const a = toMac(e.clientX, e.clientY);
+  if (e.ctrlKey) {                  // trackpad pinch → zoom around the pointer
+    zoom = Math.max(minZoom(), Math.min(4, zoom * Math.exp(-e.deltaY * 0.01)));
+    vx = a[0] - e.clientX * dpr / zoom; vy = a[1] - (e.clientY - top0) * dpr / zoom;
+    clampView(); redraw(); rectSoon();
+  } else {
+    scrollBy(-e.deltaX * dpr / zoom, -e.deltaY * dpr / zoom, a);
+  }
+}, { passive: false });
+
+// ---------- toolbar ----------
+function takeMods() {
+  const m = [...mods]; mods.clear();
+  bar.querySelectorAll('[data-mod]').forEach(b => b.classList.remove('on'));
+  return m;
+}
+// Buttons fire on touchend with preventDefault: then there is no click and no focus change, so the text field
+// keeps focus and the keyboard stays up while you press Esc, arrows or ⌃. A touch that scrolled the bar is no press.
+function onTap(el, fn) {
+  let t0 = null;
+  el.addEventListener('touchstart', e => { const t = e.changedTouches[0]; t0 = [t.clientX, t.clientY]; }, { passive: true });
+  el.addEventListener('touchend', e => {
+    const t = e.changedTouches[0], b = e.target.closest('button');
+    if (!b || !t0 || Math.hypot(t.clientX - t0[0], t.clientY - t0[1]) > 10) return;
+    e.preventDefault();
+    fn(b);
+  }, { passive: false });
+  el.addEventListener('click', e => { const b = e.target.closest('button'); if (b) fn(b); });   // mouse
+}
+onTap(bar, b => {
+  if (b.dataset.mod) {
+    const m = b.dataset.mod;
+    if (mods.has(m)) { mods.delete(m); b.classList.remove('on'); } else { mods.add(m); b.classList.add('on'); }
+  } else if (b.dataset.k) {
+    send({ t: 'key', k: b.dataset.k, m: (b.dataset.m ? b.dataset.m.split(',') : []).concat(takeMods()) });
+    if (live) lineReset();                   // the Mac's line moved on (arrows, ⏎…): start the echo afresh
+  } else if (b.id === 'kb') {
+    const on = !txt.classList.contains('on');
+    txt.classList.toggle('on', on);
+    if (on) { lineReset(); ta.focus(); } else ta.blur();
+    layout();
+  } else if (b.id === 'pad') setPad(!pad);
+  else if (b.id === 'fit') fit();
+  else if (b.id === 'one') oneToOne();
+});
+
+// ---------- text ----------
+// ⚡ live (default): every change in the field goes to the Mac at once — letters, ⌫, ⏎, a picked suggestion;
+//   the field only echoes the current line. ✎ compose: type or dictate it all, then ⏎ (text + Enter) or Вст (text only).
+const Z = '​';    // invisible first char: ⌫ on an "empty" line still deletes something, so we notice it
+let echo = '';         // the current line as the Mac has it
+const caretEnd = () => { try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {} };
+const hintUpdate = () => txt.classList.toggle('empty', ta.value.split(Z).join('') === '');
+function lineReset() {
+  echo = '';
+  ta.value = live ? Z : '';
+  caretEnd();
+  hintUpdate();
+}
+function setLive(on) {
+  live = on;
+  try { localStorage.setItem('macscreen.live', on ? '1' : '0'); } catch (e) {}
+  $('#tmode').textContent = on ? '⚡' : '✎';
+  $('#tahint').textContent = on ? 'печатай — буквы сразу на маке' : 'набери или надиктуй, потом ⏎';
+  txt.classList.toggle('live', on);
+  ta.setAttribute('autocorrect', on ? 'off' : 'on');
+  lineReset();
+}
+ta.addEventListener('input', () => {
+  if (!live) { hintUpdate(); return; }
+  const v = ta.value;
+  let now = v.split(Z).join('');
+  let back = (!v.startsWith(Z) && now === '' && echo === '') ? 1 : 0;   // ⌫ on an empty line: one more on the Mac
+  let p = 0;
+  while (p < echo.length && p < now.length && echo[p] === now[p]) p++;
+  back += echo.length - p;
+  const add = now.slice(p), m = mods.size ? takeMods() : [];
+  if (m.length && back === 0 && [...add].length === 1) {
+    send({ t: 'key', k: add, m });           // ⌃ + c and the like: a shortcut, not text
+    now = echo;
+  } else {
+    for (let i = 0; i < back; i++) send({ t: 'key', k: 'Backspace', m: i ? [] : m });
+    const lines = add.split('\n');           // a newline that slipped in (paste, dictation) = Enter
+    lines.forEach((l, i) => { if (i) send({ t: 'key', k: 'Enter', m: [] }); if (l) send({ t: 'text', s: l }); });
+    if (lines.length > 1) now = lines[lines.length - 1];
+    if (m.length && back) now = '';          // ⌥⌫ deleted who knows how much on the Mac
+  }
+  echo = now.length > 60 ? now.slice(-40) : now;
+  if (ta.value !== Z + echo) { ta.value = Z + echo; caretEnd(); }
+  hintUpdate();
+});
+const hwKeys = { Enter: 1, Escape: 1, Tab: 1, ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1 };
+ta.addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (live && hwKeys[e.key]) {               // the phone's return key, or a hardware keyboard
+    e.preventDefault();
+    const m = takeMods();
+    if (e.shiftKey) m.push('shift'); if (e.altKey) m.push('alt'); if (e.ctrlKey) m.push('ctrl'); if (e.metaKey) m.push('cmd');
+    send({ t: 'key', k: e.key, m: [...new Set(m)] });
+    lineReset();
+  } else if (!live && e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault(); sendText(true);
+  }
+});
+function sendText(enter) {
+  const s = ta.value, m = takeMods();
+  if (!s) { if (enter) send({ t: 'key', k: 'Enter', m }); return; }
+  if (m.length && [...s].length === 1) send({ t: 'key', k: s, m });
+  else send({ t: 'text', s, enter });
+  ta.value = '';
+  hintUpdate();
+}
+onTap(txt, b => {
+  if (b.id === 'tmode') { setLive(!live); ta.focus(); }
+  else if (b.id === 'tsend') { if (live) { send({ t: 'key', k: 'Enter', m: takeMods() }); lineReset(); } else sendText(true); }
+  else if (b.id === 'tpaste') sendText(false);
+});
+
+// ---------- start ----------
+addEventListener('resize', layout);
+if (window.visualViewport) { visualViewport.addEventListener('resize', layout); visualViewport.addEventListener('scroll', layout); }
+setInterval(() => {
+  if (ws && ws.readyState === 1) {
+    send({ t: 'ping', c: performance.now() });
+    lastStats = `${nFrames} к/с · ${Math.round(nBytes * 8 / 1000)} кбит/с · ${rtt} мс · ${lastWH}`;
+    if (!sticky) status(lastStats);
+  }
+  nFrames = 0; nBytes = 0;
+  // pongs come every second: 8 s of silence means the socket is dead even if the browser doesn't know yet
+  if (ws && Date.now() - lastRx > 8000) { status('связь зависла — переподключаюсь…'); connect('watchdog'); }
+}, 1000);
+// Back from the background (phone was locked, another app): iOS may have dropped the picture and the socket.
+// Ask for a ping and a fresh keyframe; reconnect only if nothing at all comes back within 2.5 s.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !canPlay || replaced) return;
+  redraw();
+  if (!ws || ws.readyState > 1) { connect('visible'); return; }
+  const t = Date.now();
+  send({ t: 'ping', c: performance.now() });
+  send({ t: 'kf' });
+  setTimeout(() => { if (ws && lastRx < t && !replaced) { status('связь зависла — переподключаюсь…'); connect('visible'); } }, 2500);
+});
+window.macscreen = { get zoom() { return zoom; }, get view() { return [vx, vy, cw / zoom, ch / zoom]; }, get rect() { return curRect; },
+  get cur() { return cur; }, get echo() { return echo; }, fit, oneToOne, setPad, setLive,
+  setView(z, x, y) { zoom = z; vx = x; vy = y; clampView(); redraw(); sendRect(false); } };
+
+setLive(live);
+setPad(pad, true);
+layout();
+const canPlay = 'VideoDecoder' in window;
+if (!canPlay) status('нужен HTTPS и браузер с WebCodecs (Safari 16.4+, Chrome)');
+else connect('start');
+</script>
+</body>
+</html>

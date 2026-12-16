@@ -24,7 +24,11 @@ private let logFile: UnsafeMutablePointer<FILE>? = {
     return fopen(logPath, "a")
 }()
 
+private let logLock = NSLock()
+
 func log(_ s: String) {
+    logLock.lock()
+    defer { logLock.unlock() }
     let line = "\(tsFormat.string(from: Date())) \(s)\n"
     fputs(line, stdout)
     if let f = logFile { fputs(line, f); fflush(f) }
@@ -177,7 +181,9 @@ let screenW = dmode.pixelWidth, screenH = dmode.pixelHeight
 let screenScale = Double(dmode.pixelWidth) / Double(max(1, dmode.width))
 
 var awakeAssertion: IOPMAssertionID = 0
+var userActivityID: IOPMAssertionID = 0
 var awakeTimer: DispatchSourceTimer?
+let awakeLock = NSLock()
 if cfg.awake {
     IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -185,8 +191,10 @@ if cfg.awake {
     let t = DispatchSource.makeTimerSource(queue: .global())
     t.schedule(deadline: .now(), repeating: 30)
     t.setEventHandler {
-        var id: IOPMAssertionID = 0
-        IOPMAssertionDeclareUserActivity("macscreen" as CFString, kIOPMUserActiveLocal, &id)
+        awakeLock.lock()
+        // Reusing the same assertion ID updates the existing assertion instead of leaking a new one every 30 s.
+        IOPMAssertionDeclareUserActivity("macscreen" as CFString, kIOPMUserActiveLocal, &userActivityID)
+        awakeLock.unlock()
     }
     t.resume()
     awakeTimer = t
@@ -195,9 +203,12 @@ if cfg.awake {
 let q = DispatchQueue(label: "macscreen.main")
 let input = Input(scale: screenScale)
 let streamer = Streamer(cfg: cfg, queue: q, input: input, width: screenW, height: screenH, scale: screenScale)
+let execRunner = ExecRunner()
+let api = API(password: cfg.password, streamer: streamer, input: input, execRunner: execRunner)
 let tunnel: Tunnel? = cfg.tunnel ? Tunnel(remote: cfg.remote, sshPort: cfg.sshPort, localPort: cfg.port, remotePort: cfg.remotePort, publicURL: cfg.publicURL) : nil
 let server = HTTPServer(port: cfg.port, webDir: cfg.webDir, queue: q)
 server.onWebSocket = { ws in streamer.attach(ws) }
+server.onAPI = { req, reply in api.handle(req, reply: reply) }
 server.onReady = {
     streamer.start()
     tunnel?.start()
@@ -219,7 +230,14 @@ for s in [SIGINT, SIGTERM, SIGHUP] {
     signal(s, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: s, queue: .main)
     src.setEventHandler {
+        awakeTimer?.cancel()
+        awakeLock.lock()
+        if awakeAssertion != 0 { IOPMAssertionRelease(awakeAssertion); awakeAssertion = 0 }
+        if userActivityID != 0 { IOPMAssertionRelease(userActivityID); userActivityID = 0 }
+        awakeLock.unlock()
         tunnel?.stop()
+        execRunner.stopAll()
+        streamer.releaseInputSync()
         log("выход")
         exit(0)
     }

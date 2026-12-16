@@ -84,6 +84,7 @@ button.on { background: #2463d6 }
   <button data-mod="shift">⇧</button>
   <button data-k="ArrowLeft" data-m="ctrl">◀ стол</button>
   <button data-k="ArrowRight" data-m="ctrl">стол ▶</button>
+  <button id="clip" title="Скопировать буфер обмена мака на телефон">📋</button>
   <button id="fit" title="Весь экран">⛶</button>
   <button id="one" title="1 пиксель мака = 1 пиксель телефона">1:1</button>
 </div>
@@ -110,7 +111,7 @@ let buf = null, bctx = null;     // full-size copy of the mac screen; frames are
 let dpr = 1, cw = 0, ch = 0;     // canvas size in device px
 let top0 = 0;                    // css px above the canvas (text bar)
 let zoom = 1, vx = 0, vy = 0;    // zoom = device px per mac px; (vx, vy) = mac px at the canvas top-left
-let ws = null, dec = null, decSig = '', haveKey = false, replaced = false;
+let ws = null, dec = null, decSig = '', haveKey = false, replaced = false, badKey = false;
 const rectOf = new Map();
 let curRect = null;
 const mods = new Set();
@@ -136,6 +137,7 @@ function connect(why = 'retry') {
   clearTimeout(retryTimer);
   drop();
   replaced = false;
+  badKey = false;
   needKey = false;
   if (!KEY) {
     // the password itself, or the whole link from «macscreen qr»
@@ -157,13 +159,15 @@ function connect(why = 'retry') {
   s.onmessage = e => {
     if (ws !== s) return;
     lastRx = Date.now();
-    if (typeof e.data === 'string') onMsg(JSON.parse(e.data)); else onFrame(e.data);
+    if (typeof e.data === 'string') {
+      try { onMsg(JSON.parse(e.data)); } catch (err) { console.warn(err); }
+    } else onFrame(e.data);
   };
   s.onclose = () => {
     if (ws !== s) return;
     ws = null; resetDecoder();
     if (replaced) { status('открыто на другом устройстве — тапни, чтобы вернуть'); return; }
-    status('нет связи — переподключаюсь…');
+    status(badKey ? 'неверный пароль — введи новый…' : 'нет связи — переподключаюсь…');
     retryTimer = setTimeout(connect, 1500);
   };
 }
@@ -191,8 +195,18 @@ function onMsg(m) {
   } else if (m.t === 'pong') {
     rtt = Math.round(performance.now() - m.c);
     if (m.x !== undefined) syncCursor(m.x, m.y);
+  } else if (m.t === 'clip') {
+    const s = m.s || '';
+    if (!s) { flash('буфер мака пуст'); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(s).then(() => flash(`скопировано (${s.length} симв.)`), () => {
+        prompt('Буфер мака (скопируй вручную):', s);
+      });
+    } else {
+      prompt('Буфер мака (скопируй вручную):', s);
+    }
   } else if (m.t === 'err') {
-    if (m.m === 'bad key') { KEY = null; try { localStorage.removeItem('macscreen.k'); } catch (e) {} status('неверный пароль'); }
+    if (m.m === 'bad key') { badKey = true; KEY = null; try { localStorage.removeItem('macscreen.k'); } catch (e) {} status('неверный пароль'); }
     if (m.m === 'replaced') replaced = true;
   }
 }
@@ -200,14 +214,17 @@ function onMsg(m) {
 // ---------- video ----------
 // frame = 16-byte header (type, key, x, y, w, h, seq, avcC length) + [avcC on keyframes] + H.264 (AVCC)
 function onFrame(ab) {
+  if (ab.byteLength < 16) return;
   const dv = new DataView(ab);
   if (dv.getUint8(0) !== 1) return;
   const key = dv.getUint8(1) & 1;
   const x = dv.getUint16(2, true), y = dv.getUint16(4, true), w = dv.getUint16(6, true), h = dv.getUint16(8, true);
   const seq = dv.getUint32(10, true), cl = dv.getUint16(14, true);
+  if (ab.byteLength < 16 + cl) return;
   send({ t: 'ack', s: seq });
   nFrames++; nBytes += ab.byteLength; lastWH = w + '×' + h;
   if (key) {
+    if (cl < 4) { askKey(); return; }
     keyAsked = 0;
     const desc = new Uint8Array(ab.slice(16, 16 + cl));
     const codec = 'avc1.' + [1, 2, 3].map(i => desc[i].toString(16).padStart(2, '0')).join('');
@@ -298,9 +315,11 @@ function sendRect(force) {
   if (!force && c && nx0 >= c.x && ny0 >= c.y && nx1 <= c.x + c.w && ny1 <= c.y + c.h &&
       c.w * c.h <= 2.5 * (nx1 - nx0) * (ny1 - ny0)) return;
   const mx = (nx1 - nx0) * 0.05, my = (ny1 - ny0) * 0.05;
-  const x0 = Math.max(0, Math.floor(nx0 - mx)) & ~1, y0 = Math.max(0, Math.floor(ny0 - my)) & ~1;
+  const x0 = Math.max(0, Math.min(W - 64, Math.floor(nx0 - mx))) & ~1;
+  const y0 = Math.max(0, Math.min(H - 64, Math.floor(ny0 - my))) & ~1;
   const x1 = Math.min(W, Math.ceil(nx1 + mx)), y1 = Math.min(H, Math.ceil(ny1 + my));
-  const w = Math.min((x1 - x0 + 1) & ~1, (W - x0) & ~1), h = Math.min((y1 - y0 + 1) & ~1, (H - y0) & ~1);
+  const w = Math.max(64, Math.min((x1 - x0 + 1) & ~1, (W - x0) & ~1));
+  const h = Math.max(64, Math.min((y1 - y0 + 1) & ~1, (H - y0) & ~1));
   if (!c || c.w !== w || c.h !== h) keyAsked = Date.now();   // a new size comes as a keyframe
   curRect = { x: x0, y: y0, w, h };
   send({ t: 'rect', x: x0, y: y0, w, h });
@@ -414,7 +433,7 @@ cv.addEventListener('touchmove', e => {
       else if (Math.hypot(m.x - g.m0.x, m.y - g.m0.y) > 12) g.mode = 'scroll';
     }
     if (g.mode === 'pinch') {
-      zoom = Math.max(minZoom(), Math.min(4, g.z0 * d / g.d0));
+      zoom = Math.max(minZoom(), Math.min(4, g.z0 * d / Math.max(1, g.d0)));
       vx = g.anchor[0] - m.x * dpr / zoom;
       vy = g.anchor[1] - (m.y - top0) * dpr / zoom;
       clampView(); redraw();
@@ -581,11 +600,13 @@ function onTap(el, fn) {
   let t0 = null;
   el.addEventListener('touchstart', e => { const t = e.changedTouches[0]; t0 = [t.clientX, t.clientY]; }, { passive: true });
   el.addEventListener('touchend', e => {
+    const start = t0; t0 = null;
     const t = e.changedTouches[0], b = e.target.closest('button');
-    if (!b || !t0 || Math.hypot(t.clientX - t0[0], t.clientY - t0[1]) > 10) return;
+    if (!b || !start || Math.hypot(t.clientX - start[0], t.clientY - start[1]) > 10) return;
     e.preventDefault();
     fn(b);
   }, { passive: false });
+  el.addEventListener('touchcancel', () => { t0 = null; }, { passive: true });
   el.addEventListener('click', e => { const b = e.target.closest('button'); if (b) fn(b); });   // mouse
 }
 onTap(bar, b => {
@@ -601,6 +622,7 @@ onTap(bar, b => {
     if (on) { lineReset(); ta.focus(); } else ta.blur();
     layout();
   } else if (b.id === 'pad') setPad(!pad);
+  else if (b.id === 'clip') send({ t: 'clip_get' });
   else if (b.id === 'fit') fit();
   else if (b.id === 'one') oneToOne();
 });
@@ -696,7 +718,7 @@ setInterval(() => {
 // Back from the background (phone was locked, another app): iOS may have dropped the picture and the socket.
 // Ask for a ping and a fresh keyframe; reconnect only if nothing at all comes back within 2.5 s.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible' || !canPlay || replaced) return;
+  if (document.visibilityState !== 'visible' || !canPlay || replaced || needKey) return;
   redraw();
   if (!ws || ws.readyState > 1) { connect('visible'); return; }
   const t = Date.now();

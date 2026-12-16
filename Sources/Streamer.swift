@@ -10,6 +10,14 @@ struct Rect: Equatable {
     var x = 0, y = 0, w = 0, h = 0
 }
 
+struct StreamerStatus {
+    let width: Int
+    let height: Int
+    let scale: Double
+    let viewerConnected: Bool
+    let captureReady: Bool
+}
+
 /// Captures the whole display at native pixels, crops the rectangle the viewer asked for (1:1, never scaled),
 /// encodes it with the hardware H.264 encoder and sends it over the WebSocket.
 /// Flow control by acks: a new frame is encoded only while fewer than `cwnd` frames are unacknowledged.
@@ -34,7 +42,9 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var forceKey = true
 
     private var viewer: WSConn?
+    private var viewerGen: UInt64 = 0
     private var streaming = false
+    private var frameWaiters = [(CVPixelBuffer?, Int, Int, Double) -> Void]()
     private var rect: Rect
     private var seq: UInt32 = 0
     private var acked: UInt32 = 0
@@ -115,6 +125,11 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
               let pb = sb.imageBuffer else { return }
         last = pb
         dirty = true
+        if !frameWaiters.isEmpty {
+            let waiters = frameWaiters
+            frameWaiters.removeAll()
+            for cb in waiters { cb(pb, W, H, scale) }
+        }
         pump()
     }
 
@@ -152,6 +167,7 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
         ws.onClose = { [weak self, weak ws] in
             guard let self, let ws, ws === self.viewer else { return }
             self.viewer = nil
+            self.viewerGen &+= 1
             self.streaming = false
             let input = self.input
             self.inputQ.async { input.release() }
@@ -164,6 +180,7 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private func setViewer(_ ws: WSConn, _ why: String) {
         let old = viewer
         viewer = ws
+        viewerGen &+= 1
         streaming = false
         acked = seq
         sentAt.removeAll()
@@ -229,10 +246,77 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
         case "ping":
             let (x, y) = input.pointer()
             viewer?.sendJSON(["t": "pong", "c": o["c"] ?? 0, "x": x, "y": y])
+        case "clip_get":
+            let target = viewer
+            let input = self.input
+            inputQ.async { [weak self] in
+                let text = input.readClipboard()
+                self?.q.async {
+                    guard let self, let target, target === self.viewer else { return }
+                    target.sendJSON(["t": "clip", "s": text])
+                    log("ввод: буфер мака → телефон (\(text.count) симв.)")
+                }
+            }
         default:
             let input = self.input
             inputQ.async { input.handle(t, o) }
         }
+    }
+
+    // MARK: HTTP API helpers
+
+    func statusSnapshot(_ completion: @escaping (StreamerStatus) -> Void) {
+        q.async { [self] in
+            completion(StreamerStatus(width: W, height: H, scale: scale, viewerConnected: viewer != nil, captureReady: last != nil))
+        }
+    }
+
+    func latestFrame(waitMs: Int, completion: @escaping (CVPixelBuffer?, Int, Int, Double) -> Void) {
+        q.async { [self] in
+            if let pb = last {
+                completion(pb, W, H, scale)
+                return
+            }
+            var called = false
+            let once: (CVPixelBuffer?, Int, Int, Double) -> Void = { pb, w, h, s in
+                guard !called else { return }
+                called = true
+                completion(pb, w, h, s)
+            }
+            frameWaiters.append(once)
+            q.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self] in
+                guard let self, !called else { return }
+                once(self.last, self.W, self.H, self.scale)
+            }
+        }
+    }
+
+    func dispatchInputSteps(_ steps: [[String: Any]], completion: @escaping (Int) -> Void) {
+        let input = self.input
+        inputQ.async {
+            var count = 0
+            for step in steps {
+                guard let t = step["t"] as? String else { continue }
+                if t == "wait" {
+                    let ms = max(0, min(5000, (step["ms"] as? NSNumber)?.intValue ?? 0))
+                    if ms > 0 { usleep(useconds_t(ms) * 1000) }
+                } else {
+                    input.handle(t, step)
+                }
+                count += 1
+            }
+            completion(count)
+        }
+    }
+
+    func releaseInputSync() {
+        let sem = DispatchSemaphore(value: 0)
+        let input = self.input
+        inputQ.async {
+            input.release()
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 0.5)
     }
 
     private func parseRect(_ o: [String: Any]) -> Rect? {
@@ -279,6 +363,7 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         let key = forceKey
+        let gen = viewerGen
         forceKey = false
         encoding = true
         let t0 = CACurrentMediaTime()
@@ -288,7 +373,7 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
                                                  duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [weak self] status, flags, sb in
             let pkt = Packet.make(status, flags, sb)
             let dt = CACurrentMediaTime() - t0
-            self?.q.async { self?.encoded(pkt, r, key, dt) }
+            self?.q.async { self?.encoded(pkt, r, key, gen, dt) }
         }
         if st != noErr {
             log("кодек: ошибка \(st), пересоздаю")
@@ -296,18 +381,28 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
             VTCompressionSessionInvalidate(enc)
             self.enc = nil
             forceKey = true
+            dirty = true
+            q.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.pump() }
         }
     }
 
-    private func encoded(_ p: Packet?, _ r: Rect, _ wantedKey: Bool, _ dt: Double) {
+    private func encoded(_ p: Packet?, _ r: Rect, _ wantedKey: Bool, _ gen: UInt64, _ dt: Double) {
         encoding = false
+        // Viewer changed or disconnected while this frame was mid-encode: never deliver a stale P-frame to the new viewer.
+        guard gen == viewerGen else {
+            if viewer != nil && streaming {
+                dirty = true
+                pump()
+            }
+            return
+        }
         guard let p else {
             log("кодек: ошибка кадра, пересоздаю")
             if let e = enc { VTCompressionSessionInvalidate(e) }
             enc = nil
             forceKey = true
             dirty = true
-            pump()
+            q.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.pump() }
             return
         }
         if p.data.isEmpty {                         // encoder dropped the frame
@@ -379,6 +474,8 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Copy the rectangle out of the full-screen NV12 frame, pixel for pixel.
     private func crop(_ src: CVPixelBuffer, _ r: Rect, _ pool: CVPixelBufferPool) -> CVPixelBuffer? {
         guard CVPixelBufferGetPlaneCount(src) == 2 else { return nil }
+        let sw = CVPixelBufferGetWidth(src), sh = CVPixelBufferGetHeight(src)
+        guard r.x >= 0, r.y >= 0, r.w > 0, r.h > 0, r.x + r.w <= sw, r.y + r.h <= sh else { return nil }
         var out: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out) == kCVReturnSuccess, let dst = out else { return nil }
         CVPixelBufferLockBaseAddress(src, .readOnly)

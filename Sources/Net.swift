@@ -2,18 +2,67 @@ import Foundation
 import Network
 import CryptoKit
 
-/// Tiny HTTP server on 127.0.0.1: serves files from web/ and upgrades /ws to a WebSocket.
+struct HTTPRequest {
+    let method: String
+    let path: String
+    let query: [String: String]
+    let headers: [String: String]
+    let body: Data
+}
+
+struct HTTPResponse {
+    let code: Int
+    let contentType: String
+    let body: Data
+    let headers: [String: String]
+
+    init(code: Int, contentType: String, body: Data, headers: [String: String] = [:]) {
+        self.code = code
+        self.contentType = contentType
+        self.body = body
+        self.headers = headers
+    }
+
+    static func json(_ code: Int, _ obj: [String: Any], headers: [String: String] = [:]) -> HTTPResponse {
+        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"ok\":false}".utf8)
+        return HTTPResponse(code: code, contentType: "application/json; charset=utf-8", body: data, headers: headers)
+    }
+
+    static func text(_ code: Int, _ s: String, headers: [String: String] = [:]) -> HTTPResponse {
+        HTTPResponse(code: code, contentType: "text/plain; charset=utf-8", body: Data(s.utf8), headers: headers)
+    }
+
+    static func reason(_ code: Int) -> String {
+        switch code {
+        case 200: return "OK"
+        case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
+        case 413: return "Payload Too Large"
+        case 500: return "Internal Server Error"
+        case 503: return "Service Unavailable"
+        default: return "Error"
+        }
+    }
+}
+
+/// Tiny HTTP server on 127.0.0.1: serves files from web/, `/health`, `/api/*`, and upgrades `/ws` to a WebSocket.
 final class HTTPServer {
     let port: UInt16
     let webDir: URL
+    private let webDirResolved: String
     let q: DispatchQueue
     var onWebSocket: ((WSConn) -> Void)?
+    var onAPI: ((HTTPRequest, @escaping (HTTPResponse) -> Void) -> Void)?
     var onReady: (() -> Void)?          // the port is ours: only now start capture and the tunnel
     private var listener: NWListener?
 
     init(port: UInt16, webDir: URL, queue: DispatchQueue) {
         self.port = port
         self.webDir = webDir
+        self.webDirResolved = webDir.resolvingSymlinksInPath().standardizedFileURL.path
         self.q = queue
     }
 
@@ -45,10 +94,14 @@ final class HTTPServer {
     }
 
     func file(_ path: String) -> (Data, String)? {
-        var p = path
+        var p = path.removingPercentEncoding ?? path
         if p == "/" || p.isEmpty { p = "/index.html" }
-        if p.contains("..") { return nil }
-        let url = webDir.appendingPathComponent(String(p.dropFirst()))
+        while p.hasPrefix("/") { p.removeFirst() }
+        if p.isEmpty || p.contains("..") { return nil }
+        let url = webDir.appendingPathComponent(p).resolvingSymlinksInPath().standardizedFileURL
+        guard url.path.hasPrefix(webDirResolved + "/") else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
         guard let d = try? Data(contentsOf: url) else { return nil }
         let types = ["html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8",
                      "css": "text/css", "png": "image/png", "svg": "image/svg+xml",
@@ -61,6 +114,18 @@ private final class HTTPConn {
     let conn: NWConnection
     let server: HTTPServer
     private var buf = [UInt8]()
+    private var headerLen: Int?
+    private var method = ""
+    private var path = "/"
+    private var query = [String: String]()
+    private var headers = [String: String]()
+    private var contentLength = 0
+    private var chunked = false
+    private var handled = false
+    private var timeoutTimer: DispatchSourceTimer?
+
+    private static let maxHeaderBytes = 32 << 10
+    private static let maxBodyBytes = 1 << 20    // 1 MB (matches nginx default)
 
     init(conn: NWConnection, server: HTTPServer) {
         self.conn = conn
@@ -69,16 +134,77 @@ private final class HTTPConn {
 
     func start() {
         conn.start(queue: server.q)
+        let t = DispatchSource.makeTimerSource(queue: server.q)
+        t.schedule(deadline: .now() + 15)
+        t.setEventHandler { [weak self] in
+            guard let self, !self.handled else { return }
+            self.handled = true
+            self.conn.cancel()
+        }
+        t.resume()
+        timeoutTimer = t
         read()
+    }
+
+    private func cancelTimer() {
+        timeoutTimer?.cancel()
+        timeoutTimer = nil
     }
 
     private func read() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, done, err in
+            guard !handled else { return }
             if let data { buf.append(contentsOf: data) }
-            if let end = headerEnd() { handle(end); return }
-            if done || err != nil || buf.count > 32768 { conn.cancel(); return }
-            read()
+            if headerLen == nil {
+                if let end = headerEnd() {
+                    if !parseHeaders(end) { return }
+                } else {
+                    if done || err != nil || buf.count > Self.maxHeaderBytes {
+                        finishCancel()
+                        return
+                    }
+                    read()
+                    return
+                }
+            }
+            guard let hLen = headerLen else { return }
+            if chunked {
+                if buf.count - hLen > Self.maxBodyBytes + 65536 {
+                    sendResponse(.json(413, ["ok": false, "error": "payload too large"]), headOnly: false)
+                    return
+                }
+                switch decodeChunked(buf[hLen...]) {
+                case .complete(let body):
+                    dispatchRequest(body)
+                    return
+                case .tooLarge:
+                    sendResponse(.json(413, ["ok": false, "error": "payload too large"]), headOnly: false)
+                    return
+                case .invalid:
+                    sendResponse(.json(400, ["ok": false, "error": "malformed chunked body"]), headOnly: false)
+                    return
+                case .incomplete:
+                    if done || err != nil { finishCancel(); return }
+                    read()
+                    return
+                }
+            } else {
+                let have = buf.count - hLen
+                if have >= contentLength {
+                    let body = contentLength > 0 ? Data(buf[hLen..<(hLen + contentLength)]) : Data()
+                    dispatchRequest(body)
+                    return
+                }
+                if done || err != nil { finishCancel(); return }
+                read()
+            }
         }
+    }
+
+    private func finishCancel() {
+        handled = true
+        cancelTimer()
+        conn.cancel()
     }
 
     private func headerEnd() -> Int? {
@@ -89,42 +215,140 @@ private final class HTTPConn {
         return nil
     }
 
-    private func handle(_ headerLen: Int) {
-        let head = String(decoding: buf[0..<headerLen], as: UTF8.self)
+    /// Returns false if the connection was already upgraded, responded to, or cancelled.
+    private func parseHeaders(_ hLen: Int) -> Bool {
+        let head = String(decoding: buf[0..<hLen], as: UTF8.self)
         var lines = head.components(separatedBy: "\r\n")
         let req = lines.removeFirst().split(separator: " ")
-        guard req.count >= 2 else { conn.cancel(); return }
-        let method = String(req[0])
-        let path = String(req[1].split(separator: "?", maxSplits: 1).first ?? "/")
-        var h = [String: String]()
+        guard req.count >= 2 else { finishCancel(); return false }
+        method = String(req[0]).uppercased()
+        let rawTarget = String(req[1])
+        let parts = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        path = String(parts[0])
+        if parts.count == 2 {
+            query = parseQuery(String(parts[1]))
+        }
         for l in lines {
             guard let c = l.firstIndex(of: ":") else { continue }
-            h[l[..<c].trimmingCharacters(in: .whitespaces).lowercased()] = l[l.index(after: c)...].trimmingCharacters(in: .whitespaces)
+            headers[l[..<c].trimmingCharacters(in: .whitespaces).lowercased()] = l[l.index(after: c)...].trimmingCharacters(in: .whitespaces)
         }
 
-        if path == "/ws", h["upgrade"]?.lowercased() == "websocket", let key = h["sec-websocket-key"] {
+        // WebSocket upgrade happens immediately without waiting for a body.
+        if path == "/ws", headers["upgrade"]?.lowercased() == "websocket", let key = headers["sec-websocket-key"] {
+            handled = true
+            cancelTimer()
             let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8)))
                 .base64EncodedString()
             let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
             conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in })
-            let ws = WSConn(conn: conn, queue: server.q, initial: Array(buf[headerLen...]))
+            let ws = WSConn(conn: conn, queue: server.q, initial: Array(buf[hLen...]))
             server.onWebSocket?(ws)
-            return
+            return false
         }
-        if path == "/health" { respond(200, "text/plain", Data("ok\n".utf8), method == "HEAD"); return }
-        guard method == "GET" || method == "HEAD", let (data, type) = server.file(path) else {
-            respond(404, "text/plain", Data("not found\n".utf8), false)
-            return
+
+        if let te = headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
+            chunked = true
+        } else if let clStr = headers["content-length"] {
+            guard let cl = Int(clStr), cl >= 0 else {
+                sendResponse(.json(400, ["ok": false, "error": "invalid content-length"]), headOnly: false)
+                return false
+            }
+            guard cl <= Self.maxBodyBytes else {
+                sendResponse(.json(413, ["ok": false, "error": "payload too large"]), headOnly: false)
+                return false
+            }
+            contentLength = cl
         }
-        respond(200, type, data, method == "HEAD")
+        headerLen = hLen
+        return true
     }
 
-    private func respond(_ code: Int, _ type: String, _ body: Data, _ headOnly: Bool) {
-        var d = Data("HTTP/1.1 \(code) \(code == 200 ? "OK" : "Not Found")\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
-        if !headOnly { d.append(body) }
+    private func dispatchRequest(_ body: Data) {
+        handled = true
+        cancelTimer()
+        if path == "/health" {
+            sendResponse(.text(200, "ok\n"), headOnly: method == "HEAD")
+            return
+        }
+        if path.hasPrefix("/api/"), let onAPI = server.onAPI {
+            let req = HTTPRequest(method: method, path: path, query: query, headers: headers, body: body)
+            let headOnly = (method == "HEAD")
+            // Keep HTTPConn alive until the async API handler replies.
+            onAPI(req) { [self] resp in
+                server.q.async { self.sendResponse(resp, headOnly: headOnly) }
+            }
+            return
+        }
+        guard method == "GET" || method == "HEAD", let (data, type) = server.file(path) else {
+            sendResponse(.text(404, "not found\n"), headOnly: method == "HEAD")
+            return
+        }
+        sendResponse(HTTPResponse(code: 200, contentType: type, body: data), headOnly: method == "HEAD")
+    }
+
+    private func sendResponse(_ r: HTTPResponse, headOnly: Bool) {
+        handled = true
+        cancelTimer()
+        var head = "HTTP/1.1 \(r.code) \(HTTPResponse.reason(r.code))\r\n"
+        head += "Content-Type: \(r.contentType)\r\n"
+        head += "Content-Length: \(r.body.count)\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Connection: close\r\n"
+        for (k, v) in r.headers {
+            head += "\(k): \(v)\r\n"
+        }
+        head += "\r\n"
+        var d = Data(head.utf8)
+        if !headOnly { d.append(r.body) }
         conn.send(content: d, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [conn] _ in
             conn.cancel()
         })
+    }
+
+    private func parseQuery(_ q: String) -> [String: String] {
+        var out = [String: String]()
+        for pair in q.split(separator: "&") where !pair.isEmpty {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let rawK = String(kv[0]).replacingOccurrences(of: "+", with: " ")
+            let rawV = kv.count == 2 ? String(kv[1]).replacingOccurrences(of: "+", with: " ") : ""
+            let k = rawK.removingPercentEncoding ?? rawK
+            let v = rawV.removingPercentEncoding ?? rawV
+            out[k] = v
+        }
+        return out
+    }
+
+    private enum ChunkResult { case incomplete, complete(Data), tooLarge, invalid }
+
+    private func decodeChunked(_ slice: ArraySlice<UInt8>) -> ChunkResult {
+        var out = Data()
+        var idx = slice.startIndex
+        let end = slice.endIndex
+        while true {
+            // find \r\n for chunk size line
+            var lineEnd: Int?
+            var j = idx
+            while j + 1 < end {
+                if slice[j] == 13 && slice[j + 1] == 10 { lineEnd = j; break }
+                j += 1
+            }
+            guard let le = lineEnd else { return .incomplete }
+            let sizeStr = String(decoding: slice[idx..<le], as: UTF8.self)
+                .split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkSize = Int(sizeStr, radix: 16), chunkSize >= 0 else { return .invalid }
+            let dataStart = le + 2
+            if chunkSize == 0 {
+                // trailing CRLF after last chunk
+                guard dataStart + 2 <= end else { return .incomplete }
+                return .complete(out)
+            }
+            if out.count + chunkSize > Self.maxBodyBytes { return .tooLarge }
+            guard dataStart + chunkSize + 2 <= end else { return .incomplete }
+            guard slice[dataStart + chunkSize] == 13 && slice[dataStart + chunkSize + 1] == 10 else { return .invalid }
+            out.append(contentsOf: slice[dataStart..<(dataStart + chunkSize)])
+            idx = dataStart + chunkSize + 2
+        }
     }
 }
 
@@ -158,7 +382,17 @@ final class WSConn {
     private func read() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [self] data, _, done, err in
             guard !closed else { return }
-            if let data { rx.append(contentsOf: data) }
+            if let data {
+                rx.append(contentsOf: data)
+                if rx.count > maxMessage + 64 {
+                    // Protect memory before a huge/malformed frame finishes parsing
+                    parse()
+                    if !closed && rx.count > maxMessage + 64 {
+                        close("слишком большое сообщение")
+                        return
+                    }
+                }
+            }
             parse()
             if let err { close("ошибка сети: \(err)"); return }
             if done { close("соединение оборвалось"); return }
@@ -179,6 +413,11 @@ final class WSConn {
                 len = 0
                 for k in 2..<10 { len = len << 8 | Int(rx[k]) }
                 i = 10
+            }
+            // RFC 6455: control frames (0x8..0xF) must not be fragmented and payload <= 125 bytes.
+            if op >= 0x8 && (!fin || len > 125 || len < 0) {
+                close("некорректный управляющий кадр")
+                return
             }
             // len < 0: a 64-bit length with the top bit set — it used to crash the range below.
             // Continuation frames count together with what is already collected.
@@ -203,8 +442,13 @@ final class WSConn {
     private func frame(_ fin: Bool, _ op: UInt8, _ p: [UInt8]) {
         switch op {
         case 0x0:
+            guard fragOp != 0 else { close("неожиданный continuation-кадр"); return }
             frag += p
-            if fin { deliver(fragOp, frag); frag = [] }
+            if fin {
+                let fop = fragOp, payload = frag
+                fragOp = 0; frag = []
+                deliver(fop, payload)
+            }
         case 0x1, 0x2:
             if fin { deliver(op, p) } else { fragOp = op; frag = p }
         case 0x8:

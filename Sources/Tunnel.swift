@@ -9,7 +9,8 @@ final class Tunnel {
     private let remotePort: UInt16
     private let publicURL: String
     private let q = DispatchQueue(label: "macscreen.tunnel")
-    private var proc: Process?
+    private let lock = NSLock()
+    private var activeProc: Process?
     private var stdinPipe: Pipe?
     private var backoff = 2.0
     private var stopping = false
@@ -25,13 +26,36 @@ final class Tunnel {
     func start() { q.async { self.connect() } }
 
     func stop() {
+        lock.lock()
         stopping = true
-        proc?.terminate()
+        let p = activeProc
+        lock.unlock()
+        p?.terminate()
+    }
+
+    private func isStopping() -> Bool {
+        lock.lock()
+        let s = stopping
+        lock.unlock()
+        return s
+    }
+
+    private func setActiveProc(_ p: Process?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopping {
+            activeProc = nil
+            return false
+        }
+        activeProc = p
+        return true
     }
 
     private func connect() {
-        guard !stopping else { return }
+        guard !isStopping() else { return }
         freeRemotePort()
+        guard !isStopping() else { return }
+
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         // -tt + a remote `sleep` makes both ends treat the session as interactive → TCP_NODELAY (no Nagle delays).
@@ -48,7 +72,8 @@ final class Tunnel {
         p.standardError = errPipe
         errPipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
-            guard !d.isEmpty, let s = String(data: d, encoding: .utf8) else { return }
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            guard let s = String(data: d, encoding: .utf8) else { return }
             for line in s.split(whereSeparator: \.isNewline) where !line.isEmpty { log("ssh: \(line)") }
         }
         let started = Date()
@@ -56,25 +81,30 @@ final class Tunnel {
             errPipe.fileHandleForReading.readabilityHandler = nil
             guard let self else { return }
             self.q.async {
-                guard !self.stopping else { return }
+                guard !self.isStopping() else { return }
                 let up = Date().timeIntervalSince(started)
                 self.backoff = up > 30 ? 2 : min(self.backoff * 2, 30)
                 log("туннель отвалился (код \(pr.terminationStatus)), повтор через \(Int(self.backoff)) с")
                 self.q.asyncAfter(deadline: .now() + self.backoff) { self.connect() }
             }
         }
+        guard setActiveProc(p) else { return }
         do {
             try p.run()
         } catch {
+            _ = setActiveProc(nil)
             log("туннель: не смог запустить ssh: \(error)")
             q.asyncAfter(deadline: .now() + 10) { self.connect() }
             return
         }
-        proc = p
         stdinPipe = inPipe
         log("туннель: подключаюсь к \(remote)…")
         q.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.proc === p, p.isRunning else { return }
+            guard let self else { return }
+            self.lock.lock()
+            let stillSame = (self.activeProc === p) && !self.stopping
+            self.lock.unlock()
+            guard stillSame, p.isRunning else { return }
             log("туннель поднят → \(self.publicURL)")
         }
     }
@@ -89,9 +119,11 @@ final class Tunnel {
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
+        guard setActiveProc(p) else { return }
         do {
             try p.run()
             p.waitUntilExit()
         } catch {}
+        _ = setActiveProc(nil)
     }
 }

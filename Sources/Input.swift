@@ -31,7 +31,7 @@ final class Input {
             guard let p = point(o) else { return }
             release()
             let right = (o["b"] as? NSNumber)?.intValue == 1
-            let n = Int64((o["n"] as? NSNumber)?.intValue ?? 1)
+            let n = Int64(max(1, min(3, (o["n"] as? NSNumber)?.intValue ?? 1)))
             let f = flags(o)
             mouse(.mouseMoved, p, .left)
             if right {
@@ -113,6 +113,24 @@ final class Input {
         leftDown = false
         dragFlags = []
         log("ввод: отпустил кнопку (перетаскивание не закончилось)")
+    }
+
+    func readClipboard() -> String {
+        if Thread.isMainThread {
+            return NSPasteboard.general.string(forType: .string) ?? ""
+        }
+        return DispatchQueue.main.sync {
+            NSPasteboard.general.string(forType: .string) ?? ""
+        }
+    }
+
+    func writeClipboard(_ s: String) {
+        let work = {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(s, forType: .string)
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
     }
 
     // MARK: mouse
@@ -234,11 +252,20 @@ final class Input {
     }
 
     private func typeUnicode(_ s: String) {
-        let units = Array(s.utf16)
-        for down in [true, false] {
-            guard let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down) else { continue }
-            units.withUnsafeBufferPointer { e.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress) }
-            e.post(tap: .cghidEventTap)
+        let all = Array(s.utf16)
+        guard !all.isEmpty else { return }
+        // CGEventKeyboardSetUnicodeString caps at 20 UTF-16 code units per event; always clear leftover flags.
+        var offset = 0
+        while offset < all.count {
+            let end = min(offset + 20, all.count)
+            let chunk = Array(all[offset..<end])
+            for down in [true, false] {
+                guard let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down) else { continue }
+                e.flags = []
+                chunk.withUnsafeBufferPointer { e.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: $0.baseAddress) }
+                e.post(tap: .cghidEventTap)
+            }
+            offset = end
         }
     }
 
